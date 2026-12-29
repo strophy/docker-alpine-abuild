@@ -1,0 +1,45 @@
+#!/bin/sh
+# For a library bump: list every aport that needs a rebuild and check whether
+# this branch bumps its pkgver/pkgrel.
+#
+# usage: check-rebuilds [base-ref] [lib...]
+#   base-ref  default: master
+#   lib       library names (no .so); default: libprotobuf libprotobuf-lite libprotoc
+# Run from the aports root, in an apk-tools 3 environment with git.
+#
+# Output columns: STATUS SOURCE APORT
+#   STATUS  ok = pkgver/pkgrel changed since merge-base, MISSING = not bumped
+#   SOURCE  linked  = an edge package (any arch) has so:<lib> in its depends
+#           grep    = only mentioned in an APKBUILD (protoc-only/static use):
+#                     check these by hand
+
+base=${1:-master}; [ $# -gt 0 ] && shift
+libs=${*:-libprotobuf libprotobuf-lite libprotoc}
+grep_re='(^|[[:space:]"])protobuf(-dev)?([[:space:]"]|$)'
+edge=https://dl-cdn.alpinelinux.org/alpine/edge
+mb=$(git merge-base "$base" HEAD) || exit 1
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+set --; for l in $libs; do set -- "$@" "so:$l.so.*"; done
+
+for arch in x86_64 aarch64 armv7 x86 ppc64le s390x riscv64 loongarch64; do
+	apk query --arch $arch --from none --allow-untrusted \
+		--repository $edge/main --repository $edge/community \
+		--repository $edge/testing \
+		--match depends --summarize origin "$@" 2>/dev/null
+done | sort -u > "$tmp/linked"
+
+git grep -l -E "$grep_re" -- '*/*/APKBUILD' | cut -d/ -f2 | sort -u > "$tmp/grep"
+
+sort -u "$tmp/linked" "$tmp/grep" | while read -r origin; do
+	src=grep; grep -qx "$origin" "$tmp/linked" && src=linked
+	ap=$(ls -d main/"$origin" community/"$origin" testing/"$origin" 2>/dev/null | head -1)
+	if [ -z "$ap" ]; then
+		st=GONE ap=$origin
+	elif git diff "$mb" HEAD -- "$ap/APKBUILD" | grep -qE '^\+pkg(ver|rel)='; then
+		st=ok
+	else
+		st=MISSING
+	fi
+	printf '%-8s %-7s %s\n' "$st" "$src" "$ap"
+done | sort -k1,1 -k2,2r -k3
